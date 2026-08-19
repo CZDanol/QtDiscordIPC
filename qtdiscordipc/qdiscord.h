@@ -8,6 +8,7 @@
 #include <QImage>
 #include <QCache>
 #include <QNetworkAccessManager>
+#include <QUrlQuery>
 
 #include "qdiscordmessage.h"
 #include "qdiscordreply.h"
@@ -108,8 +109,20 @@ signals:
 	void disconnected();
 
 private:
+	bool connectToIpc();
+	bool performHandshake(const QString &clientID);
+	bool refreshToken(QJsonObject &oauthData, const QString &clientID, const QString &clientSecret, const QStringList &scopes);
+	bool authenticateStoredToken(const QJsonObject &oauthData);
+	bool authorizeNewToken(QJsonObject &oauthData, const QString &clientID, const QString &clientSecret, const QStringList &scopes);
+	bool authenticateAccessToken(const QString &accessToken, const QString &nonce);
+	bool postOAuthTokenRequest(const QUrlQuery &query, QJsonObject &oauthData, const QString &errorCode, const QString &logPrefix);
+	QJsonObject loadOauthData() const;
+	bool saveOauthData(const QJsonObject &oauthData) const;
+	void loadIdentityFromAuth(const QJsonObject &msg);
+	static QJsonObject sanitizedForLog(QJsonObject packet);
+
 	/// Blockingly reads a single message.
-	QDiscordMessage readMessage();
+	QDiscordMessage readMessage(int timeoutMs = 3000);
 
 	void sendMessage(const QJsonObject &packet, int opCode = 1);
 
@@ -120,7 +133,7 @@ private:
 
 private:
 	/// Blocking waits until given amount of bytes is available
-	QByteArray blockingReadBytes(int bytes);
+	QByteArray blockingReadBytes(int bytes, int timeoutMs = 3000);
 
 	/// Non-blocking processes received messsages
 	void readAndProcessMessages();

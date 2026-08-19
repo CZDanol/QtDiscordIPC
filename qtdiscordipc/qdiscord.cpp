@@ -11,12 +11,40 @@
 #include <QUrlQuery>
 #include <QMetaEnum>
 #include <QRegularExpression>
+#include <QSet>
 
 struct MessageHeader {
     uint32_t opcode;
     uint32_t length;
 };
 static_assert(sizeof(MessageHeader) == 8);
+
+static constexpr int defaultDiscordIpcTimeoutMs = 3000;
+static constexpr int authorizationDiscordIpcTimeoutMs = 30000;
+static const QString discordOauthRedirectUri = QStringLiteral("http://localhost:1337/callback");
+static const QString discordOauthTokenUrl = QStringLiteral("https://discord.com/api/oauth2/token");
+
+static QJsonValue sanitizedJsonValue(const QJsonValue &value) {
+    static const QSet<QString> sensitiveKeys{
+        "access_token", "refresh_token", "client_secret", "code"
+    };
+
+    if(value.isObject()) {
+        QJsonObject obj = value.toObject();
+        for(auto it = obj.begin(), end = obj.end(); it != end; ++it)
+            it.value() = sensitiveKeys.contains(it.key()) ? QJsonValue("[redacted]") : sanitizedJsonValue(it.value());
+        return obj;
+    }
+
+    if(value.isArray()) {
+        QJsonArray arr = value.toArray();
+        for(int i = 0; i < arr.size(); i++)
+            arr[i] = sanitizedJsonValue(arr[i]);
+        return arr;
+    }
+
+    return value;
+}
 
 double QDiscord::ipcToUIVolume(double v) {
     if(v <= 0)
@@ -71,207 +99,24 @@ bool QDiscord::connect(const QString &clientID, const QString &clientSecret) {
             return false;
         }
 
-        // start connecting
-        for(int i = 0; i < 10; i++) {
-            socket_.disconnectFromServer();
-            socket_.connectToServer("discord-ipc-" + QString::number(i));
-            qDebug() << "Trying to connect to Discord (" << i << ")";
-
-            if(socket_.waitForConnected(3000))
-                break;
-        }
-        if(socket_.state() != QLocalSocket::ConnectedState) {
-            qDebug() << "Connection failed";
-            connectionError_ = "ERR 1";
-            return false;
-        }
-
-        qDebug() << "Connected";
         static const QStringList scopes{"rpc", "identify"};
 
-        // Handshake and dispatch Receive DISPATCH
-        {
-            sendMessage(QJsonObject{
-                                    {"v",         1},
-                                    {"client_id", clientID},
-                                    }, 0);
+        if(!connectToIpc() || !performHandshake(clientID))
+            return false;
 
-            const QDiscordMessage msg = readMessage();
+        QJsonObject oauthData = loadOauthData();
+        if(!oauthData["refresh_token"].isNull() && !refreshToken(oauthData, clientID, clientSecret, scopes))
+            oauthData = {};
 
-            if(msg.json.isEmpty()) {
-                qWarning() << "QDiscord - empty response" << msg.json;
-                connectionError_ = "ERR 8";
-                return false;
-            }
+        if(authenticateStoredToken(oauthData))
+            return true;
 
+        if(!authorizeNewToken(oauthData, clientID, clientSecret, scopes))
+            return false;
 
-            if(msg.json["cmd"] != "DISPATCH") {
-                qWarning() << "QDiscord - unexpected message (expected DISPATCH)" << msg.json["cmd"];
-                connectionError_ = "ERR 2";
-                return false;
-            }
-
-            cdn_ = msg.data["config"]["cdn_host"].toString();
-        }
-
-        QJsonObject oauthData;
-        QFile oauthFile("discordOauth.json");
-        if(oauthFile.exists()) {
-            oauthFile.open(QIODevice::ReadOnly);
-            oauthData = QJsonDocument::fromJson(oauthFile.readAll()).object();
-            oauthFile.close();
-        }
-
-        const auto saveOauthData = [&] {
-            oauthFile.open(QIODevice::WriteOnly);
-            oauthFile.write(QJsonDocument(oauthData).toJson(QJsonDocument::Compact));
-            oauthFile.close();
-        };
-
-        const auto loadIdentityFromAuth = [&](const QJsonObject &msg) {
-            userID_ = msg["data"]["user"]["id"].toString();
-        };
-
-        // Try refreshing token
-        if(!oauthData["refresh_token"].isNull()) {
-            QNetworkAccessManager nm;
-            QNetworkRequest req;
-            const QUrlQuery q{
-                              {"client_id",     clientID},
-                              {"client_secret", clientSecret},
-                              {"refresh_token", oauthData["refresh_token"].toString()},
-                              {"scope",         scopes.join(' ')},
-                              {"grant_type",    "refresh_token"},
-                              };
-            QUrl url("https://discord.com/api/oauth2/token");
-            req.setUrl(url);
-            req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
-            auto r = nm.post(req, q.toString(QUrl::FullyEncoded).toUtf8());
-
-            QEventLoop l;
-            QObject::connect(r, &QNetworkReply::finished, &l, &QEventLoop::quit);
-
-            qDebug() << "REFRESH REQ" << req.url() << q.toString();
-
-            l.exec();
-            r->deleteLater();
-
-            if(r->error() == QNetworkReply::NoError) {
-                qDebug() << "Successfully refreshed token";
-                oauthData = QJsonDocument::fromJson(r->readAll()).object();
-                saveOauthData();
-            }
-            else {
-                connectionError_ = "ERR 3";
-                qWarning() << "QDiscord Network error (refresh)" << r->errorString();
-            }
-        }
-
-        // Authenticate from stored token
-        if(!oauthData["access_token"].isNull()) {
-            sendMessage(QJsonObject{
-                                    {"cmd",   +CommandType::authenticate},
-                                    {"nonce", "auth_0"},
-                                    {"args",  QJsonObject{
-                                                 {"access_token", oauthData["access_token"].toString()}
-                                             }},
-                                    });
-
-            const QDiscordMessage msg = readMessage();
-            if(msg.json["cmd"] == "AUTHENTICATE" && msg.json["evt"] != "ERROR") {
-                qDebug() << "Connected through pre-stored token";
-                loadIdentityFromAuth(msg.json);
-                return true;
-            }
-        }
-
-        // When we got here, it mens that the automatic authentication on background failed -> start from scratch
-        oauthData = {};
-
-        // Send authorization request
-        {
-            // Authorize in Discord
-            QString authCode;
-            {
-                sendMessage(QJsonObject{
-                                        {"cmd",   +CommandType::authorize},
-                                        {"nonce", "auth_1"},
-                                        {"args",  QJsonObject{
-                                                     {"client_id", clientID},
-                                                     {"scopes",    QJsonArray::fromStringList(scopes)}
-                                                 }},
-                                        });
-
-                const QDiscordMessage msg = readMessage();
-                if(msg.json["cmd"] != "AUTHORIZE" || msg.json["evt"] == "ERROR") {
-                    connectionError_ = "ERR 4";
-                    qWarning() << "AUTHORIZE ERROR" << msg.json;
-                    return false;
-                }
-
-                authCode = msg.data["code"].toString();
-            }
-
-            // Get access token
-            {
-                QNetworkAccessManager nm;
-                QNetworkRequest req;
-                const QUrlQuery q{
-                                  {"client_id",     clientID},
-                                  {"client_secret", clientSecret},
-                                  {"code",          authCode},
-                                  {"scope",         scopes.join(' ')},
-                                  {"grant_type",    "authorization_code"},
-                                  };
-                QUrl url("https://discord.com/api/oauth2/token");
-                req.setUrl(url);
-                req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
-                auto r = nm.post(req, q.toString(QUrl::FullyEncoded).toUtf8());
-
-                QEventLoop l;
-                QObject::connect(r, &QNetworkReply::finished, &l, &QEventLoop::quit);
-
-                qDebug() << "AUTH REQ" << req.url() << q.toString();
-
-                l.exec();
-                r->deleteLater();
-
-                if(r->error() != QNetworkReply::NoError) {
-                    connectionError_ = "ERR 5";
-                    qWarning() << "QDiscord Network error" << r->errorString();
-                    return false;
-                }
-
-                oauthData = QJsonDocument::fromJson(r->readAll()).object();
-            }
-
-            if(oauthData["access_token"].toString().isEmpty()) {
-                connectionError_ = "ERR 6";
-                qWarning() << "QDiscord failed to obtain access token";
-                return false;
-            }
-
-            saveOauthData();
-        }
-
-        // Authenticate
-        {
-            sendMessage(QJsonObject{
-                                    {"cmd",   "AUTHENTICATE"},
-                                    {"nonce", "auth_2"},
-                                    {"args",  QJsonObject{
-                                                 {"access_token", oauthData["access_token"].toString()}
-                                             }},
-                                    });
-
-            const QDiscordMessage msg = readMessage();
-            if(msg.json["cmd"] != "AUTHENTICATE" || msg.json["evt"] == "ERROR") {
-                connectionError_ = "ERR 7";
-                qWarning() << "AUTHENTICATE ERROR" << msg.json;
-                return false;
-            }
-
-            loadIdentityFromAuth(msg.json);
+        if(!authenticateAccessToken(oauthData["access_token"].toString(), "auth_2")) {
+            connectionError_ = "ERR 7";
+            return false;
         }
 
         qDebug() << "Connection successful";
@@ -289,6 +134,196 @@ bool QDiscord::connect(const QString &clientID, const QString &clientSecret) {
 
     processing_--;
     return r;
+}
+
+bool QDiscord::connectToIpc() {
+    for(int i = 0; i < 10; i++) {
+        socket_.disconnectFromServer();
+        socket_.connectToServer("discord-ipc-" + QString::number(i));
+        qDebug() << "Trying to connect to Discord (" << i << ")";
+
+        if(socket_.waitForConnected(defaultDiscordIpcTimeoutMs))
+            break;
+    }
+
+    if(socket_.state() != QLocalSocket::ConnectedState) {
+        qDebug() << "Connection failed";
+        connectionError_ = "ERR 1";
+        return false;
+    }
+
+    qDebug() << "Connected";
+    return true;
+}
+
+bool QDiscord::performHandshake(const QString &clientID) {
+    sendMessage(QJsonObject{
+        {"v",         1},
+        {"client_id", clientID},
+    }, 0);
+
+    const QDiscordMessage msg = readMessage();
+    if(msg.json.isEmpty()) {
+        qWarning() << "QDiscord - empty response" << msg.json;
+        connectionError_ = "ERR 8";
+        return false;
+    }
+
+    if(msg.json["cmd"] != "DISPATCH") {
+        qWarning() << "QDiscord - unexpected message (expected DISPATCH)" << msg.json["cmd"];
+        connectionError_ = "ERR 2";
+        return false;
+    }
+
+    cdn_ = msg.data["config"]["cdn_host"].toString();
+    return true;
+}
+
+bool QDiscord::refreshToken(QJsonObject &oauthData, const QString &clientID, const QString &clientSecret, const QStringList &scopes) {
+    QUrlQuery query{
+        {"client_id",     clientID},
+        {"client_secret", clientSecret},
+        {"refresh_token", oauthData["refresh_token"].toString()},
+        {"scope",         scopes.join(' ')},
+        {"grant_type",    "refresh_token"},
+    };
+
+    const bool refreshed = postOAuthTokenRequest(query, oauthData, "ERR 3", "REFRESH REQ");
+    if(refreshed) {
+        qDebug() << "Successfully refreshed token";
+        saveOauthData(oauthData);
+    }
+
+    return refreshed;
+}
+
+bool QDiscord::authenticateStoredToken(const QJsonObject &oauthData) {
+    if(oauthData["access_token"].isNull())
+        return false;
+
+    const bool authenticated = authenticateAccessToken(oauthData["access_token"].toString(), "auth_0");
+    if(authenticated)
+        qDebug() << "Connected through pre-stored token";
+
+    return authenticated;
+}
+
+bool QDiscord::authorizeNewToken(QJsonObject &oauthData, const QString &clientID, const QString &clientSecret, const QStringList &scopes) {
+    sendMessage(QJsonObject{
+        {"cmd",   +CommandType::authorize},
+        {"nonce", "auth_1"},
+        {"args",  QJsonObject{
+            {"client_id", clientID},
+            {"scopes",    QJsonArray::fromStringList(scopes)}
+        }},
+    });
+
+    const QDiscordMessage msg = readMessage(authorizationDiscordIpcTimeoutMs);
+    if(msg.json["cmd"] != "AUTHORIZE" || msg.json["evt"] == "ERROR") {
+        connectionError_ = "ERR 4";
+        qWarning() << "AUTHORIZE ERROR" << sanitizedForLog(msg.json);
+        return false;
+    }
+
+    QUrlQuery query{
+        {"client_id",     clientID},
+        {"client_secret", clientSecret},
+        {"code",          msg.data["code"].toString()},
+        {"scope",         scopes.join(' ')},
+        {"redirect_uri",  discordOauthRedirectUri},
+        {"grant_type",    "authorization_code"},
+    };
+
+    if(!postOAuthTokenRequest(query, oauthData, "ERR 5", "AUTH REQ"))
+        return false;
+
+    if(oauthData["access_token"].toString().isEmpty()) {
+        connectionError_ = "ERR 6";
+        qWarning() << "QDiscord failed to obtain access token";
+        return false;
+    }
+
+    return saveOauthData(oauthData);
+}
+
+bool QDiscord::authenticateAccessToken(const QString &accessToken, const QString &nonce) {
+    sendMessage(QJsonObject{
+        {"cmd",   +CommandType::authenticate},
+        {"nonce", nonce},
+        {"args",  QJsonObject{
+            {"access_token", accessToken}
+        }},
+    });
+
+    const QDiscordMessage msg = readMessage();
+    if(msg.json["cmd"] != "AUTHENTICATE" || msg.json["evt"] == "ERROR") {
+        qWarning() << "AUTHENTICATE ERROR" << sanitizedForLog(msg.json);
+        return false;
+    }
+
+    loadIdentityFromAuth(msg.json);
+    return true;
+}
+
+bool QDiscord::postOAuthTokenRequest(const QUrlQuery &query, QJsonObject &oauthData, const QString &errorCode, const QString &logPrefix) {
+    QNetworkAccessManager nm;
+    QNetworkRequest req;
+    req.setUrl(QUrl(discordOauthTokenUrl));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+
+    QNetworkReply *reply = nm.post(req, query.toString(QUrl::FullyEncoded).toUtf8());
+
+    QEventLoop loop;
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+
+    qDebug() << logPrefix << req.url();
+    loop.exec();
+
+    const QByteArray body = reply->readAll();
+    const QNetworkReply::NetworkError error = reply->error();
+    const QString errorString = reply->errorString();
+    reply->deleteLater();
+
+    if(error != QNetworkReply::NoError) {
+        connectionError_ = errorCode;
+        qWarning() << "QDiscord OAuth network error" << logPrefix << errorString << body;
+        return false;
+    }
+
+    oauthData = QJsonDocument::fromJson(body).object();
+    return true;
+}
+
+QJsonObject QDiscord::loadOauthData() const {
+    QFile oauthFile("discordOauth.json");
+    if(!oauthFile.exists())
+        return {};
+
+    if(!oauthFile.open(QIODevice::ReadOnly)) {
+        qWarning() << "QDiscord could not read discordOauth.json" << oauthFile.errorString();
+        return {};
+    }
+
+    return QJsonDocument::fromJson(oauthFile.readAll()).object();
+}
+
+bool QDiscord::saveOauthData(const QJsonObject &oauthData) const {
+    QFile oauthFile("discordOauth.json");
+    if(!oauthFile.open(QIODevice::WriteOnly)) {
+        qWarning() << "QDiscord could not write discordOauth.json" << oauthFile.errorString();
+        return false;
+    }
+
+    oauthFile.write(QJsonDocument(oauthData).toJson(QJsonDocument::Compact));
+    return true;
+}
+
+void QDiscord::loadIdentityFromAuth(const QJsonObject &msg) {
+    userID_ = msg["data"]["user"]["id"].toString();
+}
+
+QJsonObject QDiscord::sanitizedForLog(QJsonObject packet) {
+    return sanitizedJsonValue(packet).toObject();
 }
 
 void QDiscord::disconnect() {
@@ -336,8 +371,8 @@ QImage QDiscord::getUserAvatar(const QString &userId, const QString &avatarId) {
     return {};
 }
 
-QDiscordMessage QDiscord::readMessage() {
-    const QByteArray headerBA = blockingReadBytes(sizeof(MessageHeader));
+QDiscordMessage QDiscord::readMessage(int timeoutMs) {
+    const QByteArray headerBA = blockingReadBytes(sizeof(MessageHeader), timeoutMs);
     if(headerBA.isNull()) {
         qDebug() << "Empty json message";
         return {};
@@ -345,7 +380,7 @@ QDiscordMessage QDiscord::readMessage() {
 
     const MessageHeader &header = *reinterpret_cast<const MessageHeader *>(headerBA.data());
 
-    const QByteArray data = blockingReadBytes(static_cast<int>(header.length));
+    const QByteArray data = blockingReadBytes(static_cast<int>(header.length), timeoutMs);
 
     QJsonParseError err;
     QDiscordMessage result = QDiscordMessage::fromJson(QJsonDocument::fromJson(data, &err).object(), static_cast<int>(header.opcode));
@@ -353,7 +388,7 @@ QDiscordMessage QDiscord::readMessage() {
     if(err.error != QJsonParseError::NoError)
         qWarning() << "QDiscord - failed to parse message\n\n" << data;
 
-    qDebug() << "<<<<< RECV\n" << header.opcode << header.length << result.json << "\n";
+    qDebug() << "<<<<< RECV\n" << header.opcode << header.length << sanitizedForLog(result.json) << "\n";
 
     return result;
 }
@@ -361,7 +396,7 @@ QDiscordMessage QDiscord::readMessage() {
 void QDiscord::sendMessage(const QJsonObject &packet, int opCode) {
     const QByteArray payload = QJsonDocument(packet).toJson(QJsonDocument::Compact);
 
-    qDebug() << ">>>>> SEND\n" << opCode << payload.length() << packet << "\n";
+    qDebug() << ">>>>> SEND\n" << opCode << payload.length() << sanitizedForLog(packet) << "\n";
 
     MessageHeader header;
     header.opcode = static_cast<uint32_t>(opCode);
@@ -381,11 +416,11 @@ void QDiscord::processMessage(const QDiscordMessage &msg) {
     emit messageReceived(msg);
 }
 
-QByteArray QDiscord::blockingReadBytes(int bytes) {
+QByteArray QDiscord::blockingReadBytes(int bytes, int timeoutMs) {
     blockingRead_++;
     processing_++;
     while(socket_.bytesAvailable() < bytes) {
-        if(!socket_.waitForReadyRead(3000)) {
+        if(!socket_.waitForReadyRead(timeoutMs > 0 ? timeoutMs : defaultDiscordIpcTimeoutMs)) {
             qWarning() << "QDiscord - waitForReadyRead timeout" << socket_.bytesAvailable();
             processing_--;
             blockingRead_--;

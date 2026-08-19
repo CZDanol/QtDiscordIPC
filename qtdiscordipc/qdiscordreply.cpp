@@ -6,7 +6,7 @@ QDiscordReply::QDiscordReply(const QString &nonce) : nonce_(nonce) {
 
 void QDiscordReply::onFinished(const QDiscordMessage &msg) {
 	if(msg.event == QDiscordMessage::EventType::error) {
-		qDebug() << "discord error" << msg.json;
+		qDebug() << "discord error" << msg.json["cmd"].toString() << msg.data["code"].toInt() << msg.data["message"].toString();
 		emit error(msg);
 	}
 	else
